@@ -163,16 +163,30 @@ impl TileLayout {
 
     /// Close the focused pane. Returns false if it's the last pane.
     pub fn close_focused(&mut self) -> bool {
+        let target = self.focus;
+        self.close_pane(target)
+    }
+
+    /// Close an arbitrary pane by id. Focus only moves when the closed pane was
+    /// the focused one; closing a non-focused pane leaves focus untouched so it
+    /// does not emit spurious focus events to the pane being removed. Returns
+    /// false if it's the last pane or the pane doesn't exist.
+    pub fn close_pane(&mut self, target: PaneId) -> bool {
         if self.pane_count() <= 1 {
             return false;
         }
-        let target = self.focus;
         let ids = self.pane_ids();
-        let pos = ids.iter().position(|id| *id == target).unwrap();
-        let new_focus = if pos + 1 < ids.len() {
-            ids[pos + 1]
+        let Some(pos) = ids.iter().position(|id| *id == target) else {
+            return false;
+        };
+        let new_focus = if self.focus == target {
+            if pos + 1 < ids.len() {
+                ids[pos + 1]
+            } else {
+                ids[pos - 1]
+            }
         } else {
-            ids[pos - 1]
+            self.focus
         };
         let placeholder = PaneId::from_raw(0);
         let old = std::mem::replace(&mut self.root, Node::Pane(placeholder));
@@ -739,6 +753,45 @@ mod tests {
         assert_eq!(pane_rects(&layout), before_rects);
         assert_eq!(split_snapshot(&layout), before_splits);
         assert_eq!(layout.focused(), before_focus);
+    }
+
+    #[test]
+    fn close_pane_leaves_focus_on_other_pane_untouched() {
+        let mut layout = sample_layout();
+        assert_eq!(layout.focused(), pane(2));
+
+        // Closing a non-focused pane must not move focus onto the pane being
+        // removed, which would emit a spurious focus-gained event to it.
+        assert!(layout.close_pane(pane(4)));
+
+        assert_eq!(layout.focused(), pane(2));
+        assert_eq!(layout.pane_count(), 3);
+        assert!(!layout.pane_ids().contains(&pane(4)));
+    }
+
+    #[test]
+    fn close_pane_moves_focus_only_when_closing_focused_pane() {
+        let mut layout = sample_layout();
+        assert_eq!(layout.focused(), pane(2));
+
+        assert!(layout.close_pane(pane(2)));
+
+        assert_ne!(layout.focused(), pane(2));
+        assert!(layout.pane_ids().contains(&layout.focused()));
+        assert!(!layout.pane_ids().contains(&pane(2)));
+    }
+
+    #[test]
+    fn close_pane_is_noop_for_missing_pane_or_last_pane() {
+        let mut layout = sample_layout();
+        let before_focus = layout.focused();
+        assert!(!layout.close_pane(pane(99)));
+        assert_eq!(layout.focused(), before_focus);
+        assert_eq!(layout.pane_count(), 4);
+
+        let (mut single, root) = TileLayout::new();
+        assert!(!single.close_pane(root));
+        assert_eq!(single.pane_count(), 1);
     }
 
     #[test]

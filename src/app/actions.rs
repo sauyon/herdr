@@ -3240,14 +3240,20 @@ impl AppState {
                     self.mode = Mode::Navigate;
                 }
             } else {
+                let last = self.workspaces.len() - 1;
+                // Removing a workspace before the active/selected one shifts
+                // their indices down by one; decrement to stay pointed at the
+                // same workspace instead of sliding onto its neighbor (#1621).
                 if let Some(active) = self.active {
-                    if active >= self.workspaces.len() {
-                        self.active = Some(self.workspaces.len() - 1);
-                    }
+                    let shifted = if ws_idx < active { active - 1 } else { active };
+                    self.active = Some(shifted.min(last));
                 }
-                if self.selected >= self.workspaces.len() {
-                    self.selected = self.workspaces.len() - 1;
-                }
+                let shifted_selected = if ws_idx < self.selected {
+                    self.selected - 1
+                } else {
+                    self.selected
+                };
+                self.selected = shifted_selected.min(last);
             }
         } else {
             self.remove_unattached_terminal_ids(pane_terminal_id);
@@ -4448,6 +4454,57 @@ mod tests {
 
         assert_eq!(state.workspaces.len(), 1);
         assert_eq!(state.workspaces[0].custom_name.as_deref(), Some("b"));
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn pane_died_closing_workspace_before_active_keeps_active_workspace() {
+        // #1621: with X, Y, Z and the user active on Y, X (before Y) closing
+        // itself must leave the user on Y, not slide focus onto Z.
+        let mut state = app_with_workspaces(&["x", "y", "z"]);
+        state.active = Some(1);
+        state.selected = 1;
+        let x_pane = *state.workspaces[0].panes.keys().next().unwrap();
+
+        state.handle_pane_died(x_pane);
+
+        assert_eq!(state.workspaces.len(), 2);
+        let active = state.active.expect("active workspace");
+        assert_eq!(state.workspaces[active].display_name(), "y");
+        assert_eq!(state.workspaces[state.selected].display_name(), "y");
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn pane_died_closing_workspace_after_active_keeps_active_workspace() {
+        let mut state = app_with_workspaces(&["x", "y", "z"]);
+        state.active = Some(1);
+        state.selected = 1;
+        let z_pane = *state.workspaces[2].panes.keys().next().unwrap();
+
+        state.handle_pane_died(z_pane);
+
+        assert_eq!(state.workspaces.len(), 2);
+        let active = state.active.expect("active workspace");
+        assert_eq!(state.workspaces[active].display_name(), "y");
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn pane_died_closing_active_workspace_moves_to_neighbor() {
+        let mut state = app_with_workspaces(&["x", "y", "z"]);
+        state.active = Some(1);
+        state.selected = 1;
+        let y_pane = *state.workspaces[1].panes.keys().next().unwrap();
+
+        state.handle_pane_died(y_pane);
+
+        assert_eq!(state.workspaces.len(), 2);
+        // The active workspace itself closed, so focus lands on a surviving
+        // neighbor rather than dangling.
+        let active = state.active.expect("active workspace");
+        assert!(active < state.workspaces.len());
+        assert_ne!(state.workspaces[active].display_name(), "y");
         state.assert_invariants_for_test();
     }
 
