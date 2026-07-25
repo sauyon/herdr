@@ -315,8 +315,39 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // Remember the workspace the user is actually focused on, by stable id.
+        // `close_selected_workspace` reassigns `active`/`selected` by index for
+        // the interactive "close the workspace you're on" case, but the API can
+        // target *any* workspace — including a background, programmatically
+        // created one. Without this, closing such a workspace slides focus onto
+        // the closed slot, stealing focus from wherever the user was working
+        // (#1621 — the API analogue of the pane-died focus fix).
+        let active_workspace_id = self
+            .state
+            .active
+            .and_then(|idx| self.state.workspaces.get(idx))
+            .map(|ws| ws.id.clone());
+
         self.state.selected = index;
         self.state.close_selected_workspace();
+
+        // Restore focus to the pre-close active workspace if it survived the
+        // close (its index may have shifted down). If it was the workspace we
+        // just closed, leave `close_selected_workspace`'s neighbor choice.
+        if let Some(active_id) = active_workspace_id {
+            if let Some(new_idx) = self
+                .state
+                .workspaces
+                .iter()
+                .position(|ws| ws.id == active_id)
+            {
+                self.state.selected = new_idx;
+                self.state.active = Some(new_idx);
+                self.state.ensure_workspace_visible(new_idx);
+                self.state.refresh_tab_bar_view();
+            }
+        }
+
         self.state.remove_plugin_pane_records(pane_ids);
         self.shutdown_detached_terminal_runtimes();
         self.emit_event(EventEnvelope {
@@ -453,6 +484,68 @@ mod tests {
             is_linked_worktree: true,
         });
         app
+    }
+
+    fn app_with_workspaces(n: usize) -> App {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = (0..n)
+            .map(|i| Workspace::test_new(&format!("ws{i}")))
+            .collect();
+        app.state.ensure_test_terminals();
+        app
+    }
+
+    // Closing a workspace *after* the one the user is focused on must not move
+    // focus. drovr creates and immediately closes throwaway workspaces; before
+    // this fix each close slid `active` onto the closed slot, yanking focus off
+    // the user's workspace (#1621).
+    #[test]
+    fn api_workspace_close_of_later_workspace_preserves_focus() {
+        let mut app = app_with_workspaces(3);
+        app.state.active = Some(1);
+        app.state.selected = 1;
+        let focused_id = app.state.workspaces[1].id.clone();
+        let target_id = app.state.workspaces[2].id.clone();
+
+        let response =
+            app.handle_workspace_close("req".into(), WorkspaceTarget { workspace_id: target_id });
+        let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+
+        let active = app.state.active.expect("an active workspace");
+        assert_eq!(
+            app.state.workspaces[active].id, focused_id,
+            "closing a later workspace must not steal focus"
+        );
+    }
+
+    // Same guarantee when the closed workspace sits *before* the focused one:
+    // focus must follow the user's workspace to its shifted-down index, not
+    // stay on the raw index (which would now be a different workspace).
+    #[test]
+    fn api_workspace_close_of_earlier_workspace_follows_focus() {
+        let mut app = app_with_workspaces(3);
+        app.state.active = Some(2);
+        app.state.selected = 2;
+        let focused_id = app.state.workspaces[2].id.clone();
+        let target_id = app.state.workspaces[0].id.clone();
+
+        let response =
+            app.handle_workspace_close("req".into(), WorkspaceTarget { workspace_id: target_id });
+        let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+
+        let active = app.state.active.expect("an active workspace");
+        assert_eq!(active, 1, "active index must shift down with the removed slot");
+        assert_eq!(
+            app.state.workspaces[active].id, focused_id,
+            "focus must follow the user's workspace across the index shift"
+        );
     }
 
     #[test]
